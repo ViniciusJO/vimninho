@@ -93,6 +93,9 @@ local plugins = {
 
   require("plugins.pair"),
 
+  require("plugins.languagetool"),
+  require("plugins.ltex_extra"),
+
   -- Themes
   { src = vim.pack.gh("nyoom-engineering/oxocarbon.nvim") },
   { src = vim.pack.gh("artart222/nvim-enfocado") },
@@ -158,6 +161,12 @@ end, { desc = "Toggle dynamic_colors transparency" })
 --   end
 -- end, { desc = "Toggle background transparency", silent = true, noremap = true })
 
+vim.keymap.hint("<leader>lt", "Typst")
+require("typst_preview").setup({
+  debounce = 500,
+  start_key = "<leader>ltp",
+  stop_key = "<leader>ltP",
+})
 
 -- Colorscheme persistency
 vim.utils.load_module("$HOME/.cache/nvim/colorscheme.lua", true)

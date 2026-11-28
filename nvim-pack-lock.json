@@ -76,9 +76,22 @@
       "rev": "e73c00da3a9c87a21d2a8ddf7ab4a39824bd5d56",
       "src": "https://github.com/lewis6991/hover.nvim"
     },
+    "languagetool.nvim": {
+      "rev": "5a24ae8",
+      "src": "https://github.com/liba2k/languagetool.nvim"
+    },
     "lazydev.nvim": {
       "rev": "ff2cbcba459b637ec3fd165a2be59b7bbaeedf0d",
       "src": "https://github.com/folke/lazydev.nvim"
+    },
+    "ltex-utils.nvim": {
+      "rev": "1fb6384",
+      "src": "https://github.com/jhofscheier/ltex-utils.nvim"
+    },
+    "ltex_extra.nvim": {
+      "rev": "49ea83c",
+      "src": "https://github.com/barreiroleo/ltex_extra.nvim",
+      "version": "'dev'"
     },
     "mason-lspconfig.nvim": {
       "rev": "21c5b3ebeaa0412e28096bb0701434c51c1fbf76",

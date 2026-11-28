@@ -14,6 +14,7 @@ System packages:
 - `fzf`
 - `fd`
 - `tree-sitter-cli` >= 0.26.5
+- `typst-diff`
 
 <!-- For LuaSnip: -->
 <!-- lua-jsregexp -->

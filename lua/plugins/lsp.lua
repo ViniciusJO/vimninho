@@ -153,6 +153,27 @@ return {
             telemetry = { enable = false }
           }
         },
+        ltex_plus = {
+          cmd = { "ltex-ls-plus" },
+          on_attach = function()
+            local exists_lte, lte = pcall(require, "ltex_extra")
+            if exists_lte then
+              lte.setup({
+                load_langs = { "pt-BR" },
+                init_check = true,
+                path = vim.fn.stdpath("data") .. "/ltex",
+              })
+            end
+          end,
+          settings = {
+            ltex = {
+              language = "pt-BR",
+              -- TODO: use url
+              languageToolHttpServerUri = "http://192.168.100.11:8081",
+              checkFrequency = "edit",
+            },
+          },
+        },
       }
 
       vim.lsp.config("*", { on_attach = lsp_on_attach })
@@ -168,6 +189,7 @@ return {
       end
 
       local srvs = vim.tbl_extend('force', keys(servers), mason_lspconfig.get_installed_servers())
+      srvs["ltex_plus"] = nil
       vim.lsp.enable(srvs);
 
       -- mason_lspconfig.setup_handlers({
@@ -187,6 +209,41 @@ return {
       vim.keymap.set("n", "<leader>ll", vim.diagnostic.open_float, { desc = "Show line diagnostics" })
 
       vim.g.zig_fmt_autosave = 0
+
+      -- LTEX_PLUS
+
+      local function toggle_ltex()
+        local bufnr = vim.api.nvim_get_current_buf()
+        local clients = vim.lsp.get_clients({
+          bufnr = bufnr,
+          name = "ltex_plus",
+        })
+
+        if #clients > 0 then
+          vim.lsp.buf_detach_client(bufnr, clients[1].id)
+          vim.notify("LTex LSP off", vim.log.levels.INFO)
+          return
+        end
+
+        vim.lsp.start(vim.lsp.config.ltex_plus, { bufnr = bufnr, })
+        vim.notify("LTex LSP on", vim.log.levels.INFO)
+      end
+
+      vim.keymap.set("n", "<leader>st", toggle_ltex, {
+        desc = "Toggle LSP LanguageTool",
+      })
+
+      vim.api.nvim_create_user_command("LtexToggle", toggle_ltex, {})
+
+      vim.api.nvim_create_user_command("LtexEnable", function()
+        vim.lsp.start(vim.lsp.config.ltex_plus, { bufnr = 0, })
+      end, {})
+
+      vim.api.nvim_create_user_command("LtexDisable", function()
+        for _, client in ipairs(vim.lsp.get_clients({ bufnr = 0, name = "ltex_plus", })) do
+          vim.lsp.buf_detach_client(0, client.id)
+        end
+      end, {})
     end,
   },
 }
