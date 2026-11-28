@@ -163,9 +163,9 @@ end, { desc = "Toggle dynamic_colors transparency" })
 
 vim.keymap.hint("<leader>lt", "Typst")
 require("typst_preview").setup({
-  debounce = 500,
-  start_key = "<leader>ltp",
-  stop_key = "<leader>ltP",
+  debounce_ms = 200,
+  start_mapping = "<leader>ltp",
+  stop_mapping  = "<leader>ltP",
 })
 
 -- Colorscheme persistency

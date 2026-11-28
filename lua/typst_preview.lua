@@ -1,268 +1,292 @@
 local M = {}
 
-local uv = vim.uv
-
 local config = {
-    debounce = 1500,
-    diff_cmd = "typst-diff",
-    viewer_cmd = "mupdf",
     preview_dir = ".typst_preview",
+    snapshot_name = "buffer.typ",
+    output_name = "diff.pdf",
+    temp_output_name = "diff.tmp.pdf",
 
-    start_key = "<leader>tp",
-    stop_key = "<leader>tP",
+    debounce_ms = 1500,
+
+    diff_command = "typst-diff",
+    viewer_command = "mupdf",
+
+    start_mapping = "<leader>tp",
+    stop_mapping = "<leader>tP",
 }
 
 local state = {
+    active = false,
+
     buf = nil,
     source = nil,
     root = nil,
     dir = nil,
+
     snapshot = nil,
     output = nil,
-    staging = nil,
+    temp_output = nil,
 
     timer = nil,
     diff_job = nil,
-    viewer_job = nil,
     viewer_pid = nil,
 
     links = {},
     created_dir = false,
-    generation = 0,
+
+    augroup = nil,
 }
 
 local function notify(message, level)
-    vim.notify("[TypstPreview] " .. message, level or vim.log.levels.INFO)
+    vim.notify(message, level or vim.log.levels.INFO)
 end
 
 local function exists(path)
-    return uv.fs_lstat(path) ~= nil
+    return vim.uv.fs_lstat(path) ~= nil
 end
 
-local function mkdir(path)
+local function join(...)
+    return table.concat({ ... }, "/")
+end
+
+local function is_executable(command)
+    return vim.fn.executable(command) == 1
+end
+
+local function stop_diff_job()
+    if state.diff_job then
+        pcall(vim.fn.jobstop, state.diff_job)
+        state.diff_job = nil
+    end
+end
+
+local function close_viewer()
+    if state.viewer_pid then
+        pcall(vim.uv.kill, state.viewer_pid, 15)
+        state.viewer_pid = nil
+    end
+end
+
+local function remove_file(path)
     if exists(path) then
-        return true
+        vim.uv.fs_unlink(path)
     end
-
-    local ok, err = uv.fs_mkdir(path, 448) -- 0700
-    if not ok then
-        notify("Cannot create directory: " .. tostring(err), vim.log.levels.ERROR)
-        return false
-    end
-
-    return true
 end
 
-local function write_file(path, content)
-    local file, err = io.open(path, "wb")
-
-    if not file then
-        notify("Cannot write snapshot: " .. tostring(err), vim.log.levels.ERROR)
+local function save_snapshot()
+    if not vim.api.nvim_buf_is_valid(state.buf) then
         return false
     end
 
-    local ok, write_err = file:write(content)
-    file:close()
+    local lines = vim.api.nvim_buf_get_lines(
+        state.buf,
+        0,
+        -1,
+        false
+    )
 
-    if not ok then
-        notify("Snapshot write failed: " .. tostring(write_err), vim.log.levels.ERROR)
-        return false
-    end
-
-    return true
-end
-
-local function buffer_content(buf)
-    local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
     local content = table.concat(lines, "\n")
 
-    if vim.bo[buf].endofline then
+    if vim.api.nvim_get_option_value("endofline", {
+        buf = state.buf,
+    }) then
         content = content .. "\n"
     end
 
-    return content
-end
+    local fd, err = vim.uv.fs_open(state.snapshot, "w", 420)
 
-local function is_running(job)
-    return job and job > 0 and vim.fn.jobwait({ job }, 0)[1] == -1
-end
-
-local function stop_diff()
-    if is_running(state.diff_job) then
-        vim.fn.jobstop(state.diff_job)
-    end
-
-    state.diff_job = nil
-end
-
-local function create_project_links()
-    local request = uv.fs_scandir(state.root)
-
-    if not request then
-        notify("Cannot scan project directory", vim.log.levels.ERROR)
+    if not fd then
+        notify("Cannot open snapshot: " .. tostring(err), vim.log.levels.ERROR)
         return false
     end
 
+    if type(fd) ~= "number" then
+      notify("Invalid file descriptor", vim.log.levels.ERROR)
+      return false
+    end
+
+    local _, write_err = vim.uv.fs_write(fd, content, 0)
+    vim.uv.fs_close(fd)
+
+    if write_err then
+        notify("Cannot write snapshot: " .. tostring(write_err), vim.log.levels.ERROR)
+        return false
+    end
+
+    return true
+end
+
+-- Refresh symlinks for all project entries.
+--
+-- Regular files already present in the preview directory are preserved.
+-- Existing symlinks are recreated to avoid stale or dangling targets.
+local function refresh_project_links()
+    local request, err = vim.uv.fs_scandir(state.root)
+
+    if not request then
+        notify(
+            "Cannot scan project directory: " .. tostring(err),
+            vim.log.levels.ERROR
+        )
+        return false
+    end
+
+    local discovered = {}
+
     while true do
-        local name = uv.fs_scandir_next(request)
+        local name = vim.uv.fs_scandir_next(request)
 
         if not name then
             break
         end
 
-        -- Never link the preview directory or the original entry file.
-        if name ~= config.preview_dir
-            and state.root .. "/" .. name ~= state.source then
+        local target = join(state.root, name)
+        local link = join(state.dir, name)
 
-            local target = state.root .. "/" .. name
-            local link = state.dir .. "/" .. name
+        if name ~= config.preview_dir and target ~= state.source then
+            discovered[link] = true
 
-            if not exists(link) then
-                local ok = uv.fs_symlink(target, link)
+            local stat = vim.uv.fs_lstat(link)
 
-                if ok then
-                    table.insert(state.links, link)
+            -- Preserve manually created regular files.
+            if not stat or stat.type == "link" then
+                -- Remove an existing symlink, even if it is dangling.
+                if stat then
+                    vim.uv.fs_unlink(link)
                 end
+
+                local ok, link_err = vim.uv.fs_symlink(target, link)
+
+                if not ok then
+                    notify(
+                        "Cannot link " .. name .. ": " .. tostring(link_err),
+                        vim.log.levels.ERROR
+                    )
+                    return false
+                end
+
+                state.links[link] = true
             end
+        end
+    end
+
+    -- Remove symlinks belonging to files that no longer exist.
+    for link in pairs(state.links) do
+        if not discovered[link] then
+            if exists(link) then
+                vim.uv.fs_unlink(link)
+            end
+
+            state.links[link] = nil
         end
     end
 
     return true
 end
 
-local function save_snapshot()
-    if not state.buf or not vim.api.nvim_buf_is_valid(state.buf) then
-        return false
+local function open_viewer()
+    if state.viewer_pid then
+        -- SIGHUP makes MuPDF reload the document.
+        local ok = pcall(vim.uv.kill, state.viewer_pid, 1)
+
+        if ok then
+            return
+        end
+
+        state.viewer_pid = nil
     end
 
-    return write_file(
-        state.snapshot,
-        buffer_content(state.buf)
-    )
-end
-
-local function start_viewer()
-    if is_running(state.viewer_job) then
-        return
-    end
-
-    if not vim.fn.executable(config.viewer_cmd) then
-        notify(config.viewer_cmd .. " is not installed", vim.log.levels.ERROR)
-        return
-    end
-
-    state.viewer_job = vim.fn.jobstart({
-        config.viewer_cmd,
+    local job = vim.fn.jobstart({
+        config.viewer_command,
         state.output,
     }, {
-        on_exit = function()
-            state.viewer_job = nil
-            state.viewer_pid = nil
-        end,
+        detach = true,
     })
 
-    if state.viewer_job <= 0 then
+    if job <= 0 then
         notify("Could not start MuPDF", vim.log.levels.ERROR)
-        state.viewer_job = nil
         return
     end
 
-    state.viewer_pid = vim.fn.jobpid(state.viewer_job)
-end
-
-local function reload_viewer()
-    if not is_running(state.viewer_job) then
-        start_viewer()
-        return
-    end
-
-    if state.viewer_pid then
-        -- Linux SIGHUP: reload the currently viewed document.
-        uv.kill(state.viewer_pid, 1)
-    end
+    state.viewer_pid = vim.fn.jobpid(job)
 end
 
 local function run_diff()
-    if not state.buf then
+    if not state.active then
         return
     end
 
-    state.generation = state.generation + 1
-    local generation = state.generation
+    if not vim.api.nvim_buf_is_valid(state.buf) then
+        return
+    end
 
-    stop_diff()
+    -- Refresh project files before compiling. This ensures newly added
+    -- bibliography files, images, and other assets are available.
+    if not refresh_project_links() then
+        return
+    end
 
     if not save_snapshot() then
         return
     end
 
-    if not vim.fn.executable(config.diff_cmd) then
-        notify(config.diff_cmd .. " is not installed", vim.log.levels.ERROR)
-        return
-    end
+    stop_diff_job()
 
-    -- Remove stale staging output.
-    if exists(state.staging) then
-        uv.fs_unlink(state.staging)
-    end
-
-    local stderr = {}
+    remove_file(state.temp_output)
 
     local job = vim.fn.jobstart({
-        config.diff_cmd,
+        config.diff_command,
         state.source,
         state.snapshot,
         "-o",
-        state.staging,
+        state.temp_output,
     }, {
         cwd = state.root,
 
-        on_stderr = function(_, data)
-            if data then
-                for _, line in ipairs(data) do
-                    if line ~= "" then
-                        table.insert(stderr, line)
-                    end
-                end
-            end
-        end,
-
-        on_exit = function(_, exit_code)
+        on_exit = function(_, code)
             vim.schedule(function()
-                -- Ignore results from an outdated compilation.
-                if generation ~= state.generation then
+                state.diff_job = nil
+
+                if not state.active then
                     return
                 end
 
-                state.diff_job = nil
-
-                if exit_code ~= 0 then
+                if code ~= 0 then
                     notify(
-                        "typst-diff failed:\n" .. table.concat(stderr, "\n"),
+                        "typst-diff failed with exit code " .. code,
                         vim.log.levels.ERROR
                     )
                     return
                 end
 
-                if not exists(state.staging) then
-                    notify("Diff PDF was not generated", vim.log.levels.ERROR)
+                if not exists(state.temp_output) then
+                    notify(
+                        "typst-diff did not produce an output PDF",
+                        vim.log.levels.ERROR
+                    )
                     return
                 end
 
-                -- Atomic replacement: MuPDF never sees a partially written PDF.
-                local ok, err = uv.fs_rename(state.staging, state.output)
+                local ok, err = vim.uv.fs_rename(
+                    state.temp_output,
+                    state.output
+                )
 
                 if not ok then
-                    notify("Cannot replace PDF: " .. tostring(err), vim.log.levels.ERROR)
+                    notify(
+                        "Could not update preview PDF: " .. tostring(err),
+                        vim.log.levels.ERROR
+                    )
                     return
                 end
 
-                reload_viewer()
+                open_viewer()
             end)
         end,
     })
 
     if job <= 0 then
+        state.diff_job = nil
         notify("Could not start typst-diff", vim.log.levels.ERROR)
         return
     end
@@ -271,24 +295,15 @@ local function run_diff()
 end
 
 local function schedule_diff()
-    if not state.timer then
-        state.timer = uv.new_timer()
-    end
-
-    -- Snapshot immediately; only compilation is debounced.
-    if not save_snapshot() then
+    if not state.active or not state.timer then
         return
     end
 
-    -- Invalidate and cancel any older compilation.
-    state.generation = state.generation + 1
-    stop_diff()
-
     state.timer:stop()
 
-    state.timer:start(config.debounce, 0, vim.schedule_wrap(function()
-        run_diff()
-    end))
+    state.timer:start(config.debounce_ms, 0, function()
+        vim.schedule(run_diff)
+    end)
 end
 
 local function cleanup()
@@ -298,53 +313,45 @@ local function cleanup()
         state.timer = nil
     end
 
-    state.generation = state.generation + 1
-    stop_diff()
+    stop_diff_job()
+    close_viewer()
 
-    if is_running(state.viewer_job) then
-        vim.fn.jobstop(state.viewer_job)
+    if state.augroup then
+        pcall(vim.api.nvim_del_augroup_by_id, state.augroup)
+        state.augroup = nil
     end
 
-    state.viewer_job = nil
-    state.viewer_pid = nil
+    remove_file(state.snapshot)
+    remove_file(state.output)
+    remove_file(state.temp_output)
 
-    -- Remove only files owned by this module.
-    for _, path in ipairs({
-        state.snapshot,
-        state.output,
-        state.staging,
-    }) do
-        if path and exists(path) then
-            uv.fs_unlink(path)
-        end
-    end
-
-    -- Remove only symlinks created by this session.
-    for _, path in ipairs(state.links) do
+    for path in pairs(state.links) do
         if exists(path) then
-            uv.fs_unlink(path)
+            vim.uv.fs_unlink(path)
         end
     end
 
-    -- Do not remove a directory containing unrelated user files.
-    if state.dir and state.created_dir then
-        uv.fs_rmdir(state.dir)
+    state.links = {}
+
+    -- Only remove the directory if this module created it.
+    if state.created_dir then
+        pcall(vim.uv.fs_rmdir, state.dir)
     end
 
+    state.active = false
     state.buf = nil
     state.source = nil
     state.root = nil
     state.dir = nil
     state.snapshot = nil
     state.output = nil
-    state.staging = nil
-    state.links = {}
+    state.temp_output = nil
     state.created_dir = false
 end
 
 function M.start()
-    if state.buf then
-        notify("Preview is already running")
+    if state.active then
+        notify("Typst preview is already running")
         return
     end
 
@@ -352,66 +359,101 @@ function M.start()
     local source = vim.api.nvim_buf_get_name(buf)
 
     if source == "" then
-        notify("Save the document before starting preview", vim.log.levels.ERROR)
+        notify("Buffer has no file name", vim.log.levels.ERROR)
         return
     end
-
-    source = vim.fs.normalize(source)
 
     if not source:match("%.typ$") then
-        notify("Current buffer is not a .typ file", vim.log.levels.ERROR)
+        notify("Current buffer is not a Typst file", vim.log.levels.ERROR)
         return
     end
 
-    if not exists(source) then
-        notify("Source file does not exist on disk", vim.log.levels.ERROR)
+    if not is_executable(config.diff_command) then
+        notify(
+            "Command not found: " .. config.diff_command,
+            vim.log.levels.ERROR
+        )
+        return
+    end
+
+    if not is_executable(config.viewer_command) then
+        notify(
+            "Command not found: " .. config.viewer_command,
+            vim.log.levels.ERROR
+        )
         return
     end
 
     state.buf = buf
-    state.source = source
-    state.root = vim.fs.dirname(source)
-    state.dir = state.root .. "/" .. config.preview_dir
+    state.source = vim.fn.fnamemodify(source, ":p")
+    state.root = vim.fn.fnamemodify(state.source, ":h")
 
-    state.snapshot = state.dir .. "/buffer.typ"
-    state.output = state.dir .. "/diff.pdf"
-    state.staging = state.dir .. "/diff.tmp.pdf"
+    state.dir = join(state.root, config.preview_dir)
+
+    state.snapshot = join(state.dir, config.snapshot_name)
+    state.output = join(state.dir, config.output_name)
+    state.temp_output = join(state.dir, config.temp_output_name)
 
     state.created_dir = not exists(state.dir)
 
-    if not mkdir(state.dir) then
+    local ok, err = vim.fn.mkdir(state.dir, "p")
+
+    if ok == 0 and not exists(state.dir) then
+        notify(
+            "Cannot create preview directory: " .. tostring(err),
+            vim.log.levels.ERROR
+        )
+        return
+    end
+
+    state.links = {}
+    state.active = true
+
+    state.timer = vim.uv.new_timer()
+
+    if not refresh_project_links() then
         cleanup()
         return
     end
 
-    if not create_project_links() then
-        cleanup()
-        return
-    end
+    state.augroup = vim.api.nvim_create_augroup(
+        "TypstPreview",
+        { clear = true }
+    )
 
-    if not save_snapshot() then
-        cleanup()
-        return
-    end
+    vim.api.nvim_create_autocmd({
+        "TextChanged",
+        "TextChangedI",
+        "BufWritePost"
+    }, {
+        group = state.augroup,
+        buffer = buf,
+        callback = schedule_diff,
+    })
 
-    -- Initial compilation does not wait for the debounce.
+    vim.api.nvim_create_autocmd("VimLeavePre", {
+        group = state.augroup,
+        callback = cleanup,
+    })
+
+    notify("Typst preview started")
+
+    -- Generate the initial preview.
     run_diff()
-
-    notify("Preview started: " .. state.output)
 end
 
 function M.stop()
-    if not state.buf then
-        notify("Preview is not running")
+    if not state.active then
+        notify("Typst preview is not running")
         return
     end
 
     cleanup()
-    notify("Preview stopped")
+    notify("Typst preview stopped")
 end
 
 function M.toggle()
-    if state.buf then
+    if state.active then
         M.stop()
     else
         M.start()
@@ -419,54 +461,39 @@ function M.toggle()
 end
 
 function M.setup(opts)
-    config = vim.tbl_deep_extend("force", config, opts or {})
+    opts = opts or {}
 
-    local group = vim.api.nvim_create_augroup("TypstPreview", {
-        clear = true,
-    })
+    config = vim.tbl_deep_extend("force", config, opts)
 
-    vim.api.nvim_create_autocmd({
-        "TextChanged",
-        "TextChangedI",
-    }, {
-        group = group,
-        callback = function(args)
-            if args.buf == state.buf then
-                schedule_diff()
-            end
-        end,
-    })
+    vim.api.nvim_create_user_command(
+        "TypstPreviewStart",
+        M.start,
+        {}
+    )
 
-    vim.api.nvim_create_autocmd("BufWritePost", {
-        group = group,
-        callback = function(args)
-            if args.buf == state.buf then
-                schedule_diff()
-            end
-        end,
-    })
+    vim.api.nvim_create_user_command(
+        "TypstPreviewStop",
+        M.stop,
+        {}
+    )
 
-    vim.api.nvim_create_autocmd("BufWipeout", {
-        group = group,
-        callback = function(args)
-            if args.buf == state.buf then
-                cleanup()
-            end
-        end,
-    })
+    vim.api.nvim_create_user_command(
+        "TypstPreviewToggle",
+        M.toggle,
+        {}
+    )
 
-    vim.api.nvim_create_user_command("TypstPreviewStart", M.start, {})
-    vim.api.nvim_create_user_command("TypstPreviewStop", M.stop, {})
-    vim.api.nvim_create_user_command("TypstPreviewToggle", M.toggle, {})
+    if config.start_mapping then
+        vim.keymap.set("n", config.start_mapping, M.start, {
+            desc = "Start Typst preview",
+        })
+    end
 
-    vim.keymap.set("n", config.start_key, M.start, {
-        desc = "Start Typst diff preview",
-    })
-
-    vim.keymap.set("n", config.stop_key, M.stop, {
-        desc = "Stop Typst diff preview",
-    })
+    if config.stop_mapping then
+        vim.keymap.set("n", config.stop_mapping, M.stop, {
+            desc = "Stop Typst preview",
+        })
+    end
 end
 
 return M
-
