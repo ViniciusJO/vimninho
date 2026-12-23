@@ -11,8 +11,8 @@ local function makeopt(description)
 end
 
 -- Source configs
-vim.keymap.set('n', '<leader>r', function() vim.cmd.source(vim.g.runtimepath .. '/init.lua') end,
-  { desc = 'Source configs', silent = false, noremap = true })
+-- vim.keymap.set('n', '<leader>r', function() vim.cmd.source(vim.g.runtimepath .. '/init.lua') end,
+--   { desc = 'Source configs', silent = false, noremap = true })
 
 vim.keymap.set({ 'n' }, '<leader>Ll', ':source %<CR>', makeopt("Source current file"))
 vim.keymap.set({ 'n' }, '<leader>LL', ':source '..vim.g.runtimepath..'/init.lua<CR>', makeopt("Source global config"))

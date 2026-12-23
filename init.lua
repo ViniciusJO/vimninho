@@ -5,6 +5,7 @@
 vim.opt.termguicolors = true
 
 require("utils")
+require("vim_utils")
 require("options")
 require("keymaps")
 require("autocmds")
